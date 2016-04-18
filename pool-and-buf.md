@@ -128,7 +128,8 @@ void *ngx_pcalloc(ngx_pool_t *pool, size_t size);
 void *ngx_pmemalign(ngx_pool_t *pool, size_t size, size_t alignment);
 ngx_int_t ngx_pfree(ngx_pool_t *pool, void *p);
 
-
+/* 申请内存时附带一些其他资源（比如说打开的文件），这些资源和申请的内存绑定在一起，一起使用和释放。
+ */
 ngx_pool_cleanup_t *ngx_pool_cleanup_add(ngx_pool_t *p, size_t size);
 void ngx_pool_run_cleanup_file(ngx_pool_t *p, ngx_fd_t fd);
 void ngx_pool_cleanup_file(void *data);
@@ -168,3 +169,11 @@ ngx_chain_t *ngx_chain_update_sent(ngx_chain_t *in, off_t sent);
 ## Flow
 
 ![](https://github.com/paulran/nginx-source-analysis/blob/master/jpg/ngx_pool_t.jpg)
+
+
+##  Design characteristics
+
+1. 先预先从系统申请一块大的内存，然后从这块大内存中分配小块内存给应用。减少系统函数调用的次数。
+2. 小块内存没有提供单独的释放接口，都是同时释放整块大内存。适合有比较明确的阶段，而对每一个阶段又有明确的实效业务逻辑，比如对每个connection、request的处理。在每个阶段的开始创建内存池，在阶段结束时销毁内存池。
+3. 对齐地分配内存。能加快数据的读写。
+
