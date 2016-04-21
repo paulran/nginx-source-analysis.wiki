@@ -61,7 +61,7 @@ typedef struct {
 /* 每一个 phase 都对应有一个 ngx_http_phase_t，即表示一个 phase 可以有多个 handler。
  */
 typedef struct {
-    ngx_array_t                handlers; // 存储 ngx_http_phase_handler_t*
+    ngx_array_t                handlers; // 存储 ngx_http_handler_pt*
 } ngx_http_phase_t;
 ```
 
@@ -75,7 +75,8 @@ static ngx_int_t ngx_http_xxx_init(ngx_conf_t *cf)
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
 
-    h = ngx_array_push(&cmcf->phases[NGX_HTTP_XXX_PHASE].handlers);  // 将 phase 与 handler 绑定，ngx_http_phase_t phases[NGX_HTTP_LOG_PHASE + 1];
+    /* 将 phase 与 handler 绑定：某个 http phase handler 是固定与一个或多个 phase 绑定，在这个 init 函数中写死。 */
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_XXX_PHASE].handlers);  // ngx_http_phase_t phases[NGX_HTTP_LOG_PHASE + 1];
     if (h == NULL) {
         return NGX_ERROR;
     }
@@ -98,7 +99,162 @@ ngx_int_t ngx_http_core_try_files_phase(ngx_http_request_t *r, ngx_http_phase_ha
 ngx_int_t ngx_http_core_content_phase(ngx_http_request_t *r, ngx_http_phase_handler_t *ph);
 ```
 
-### 6. 运行所有的 phases
+### 6. init phase handlers
+```c
+typedef struct {
+    ... ...
+
+    ngx_http_phase_engine_t    phase_engine;
+
+    ... ...
+
+    ngx_http_phase_t           phases[NGX_HTTP_LOG_PHASE + 1];
+} ngx_http_core_main_conf_t;
+
+/*  init 调用顺序：先 http phase handler module 的 ngx_http_xxx_init，再调用 ngx_http_init_phase_handlers。
+ *  ngx_http_core_main_conf_t *cmcf;
+ *  cmcf->phase_engine.handlers, saving ngx_http_phase_handler_t *ph. 
+ *  cmcf->phases[i].handlers, ngx_array_t, saving ngx_http_handler_pt *h[], ph->handler = h[j].
+ */
+static ngx_int_t ngx_http_init_phase_handlers(ngx_conf_t *cf, ngx_http_core_main_conf_t *cmcf)
+{
+    ngx_int_t                   j;
+    ngx_uint_t                  i, n;
+    ngx_uint_t                  find_config_index, use_rewrite, use_access;
+    ngx_http_handler_pt        *h;
+    ngx_http_phase_handler_t   *ph;
+    ngx_http_phase_handler_pt   checker;
+
+    cmcf->phase_engine.server_rewrite_index = (ngx_uint_t) -1;
+    cmcf->phase_engine.location_rewrite_index = (ngx_uint_t) -1;
+    find_config_index = 0;
+    use_rewrite = cmcf->phases[NGX_HTTP_REWRITE_PHASE].handlers.nelts ? 1 : 0;
+    use_access = cmcf->phases[NGX_HTTP_ACCESS_PHASE].handlers.nelts ? 1 : 0;
+
+    n = use_rewrite + use_access + cmcf->try_files + 1 /* find config phase */;
+
+    for (i = 0; i < NGX_HTTP_LOG_PHASE; i++) {
+        n += cmcf->phases[i].handlers.nelts;
+    }
+
+    ph = ngx_pcalloc(cf->pool,
+                     n * sizeof(ngx_http_phase_handler_t) + sizeof(void *));
+    if (ph == NULL) {
+        return NGX_ERROR;
+    }
+
+    cmcf->phase_engine.handlers = ph;
+    n = 0;
+
+    for (i = 0; i < NGX_HTTP_LOG_PHASE; i++) {
+        h = cmcf->phases[i].handlers.elts;
+
+        switch (i) {
+
+        case NGX_HTTP_SERVER_REWRITE_PHASE:
+            if (cmcf->phase_engine.server_rewrite_index == (ngx_uint_t) -1) {
+                cmcf->phase_engine.server_rewrite_index = n;
+            }
+            checker = ngx_http_core_rewrite_phase;
+
+            break;
+
+        case NGX_HTTP_FIND_CONFIG_PHASE:
+            find_config_index = n;
+
+            ph->checker = ngx_http_core_find_config_phase;
+            n++;
+            ph++;
+
+            continue;
+
+        case NGX_HTTP_REWRITE_PHASE:
+            if (cmcf->phase_engine.location_rewrite_index == (ngx_uint_t) -1) {
+                cmcf->phase_engine.location_rewrite_index = n;
+            }
+            checker = ngx_http_core_rewrite_phase;
+
+            break;
+
+        case NGX_HTTP_POST_REWRITE_PHASE:
+            if (use_rewrite) {
+                ph->checker = ngx_http_core_post_rewrite_phase;
+                ph->next = find_config_index;
+                n++;
+                ph++;
+            }
+
+            continue;
+
+        case NGX_HTTP_ACCESS_PHASE:
+            checker = ngx_http_core_access_phase;
+            n++;
+            break;
+
+        case NGX_HTTP_POST_ACCESS_PHASE:
+            if (use_access) {
+                ph->checker = ngx_http_core_post_access_phase;
+                ph->next = n;
+                ph++;
+            }
+
+            continue;
+
+        case NGX_HTTP_TRY_FILES_PHASE:
+            if (cmcf->try_files) {
+                ph->checker = ngx_http_core_try_files_phase;
+                n++;
+                ph++;
+            }
+
+            continue;
+
+        case NGX_HTTP_CONTENT_PHASE:
+            checker = ngx_http_core_content_phase;
+            break;
+
+        default:
+            checker = ngx_http_core_generic_phase;
+        }
+
+        n += cmcf->phases[i].handlers.nelts;
+
+        /* 同一个 phase，cmcf->phases[i].handlers 可能有多个 ngx_http_handler_pt 。*/
+        for (j = cmcf->phases[i].handlers.nelts - 1; j >=0; j--) {
+            ph->checker = checker;
+            ph->handler = h[j];
+            ph->next = n;
+            ph++;
+        }
+    }
+
+    return NGX_OK;
+}
+```
+初始化后的结果示例：
+```c
+cmcf->phase_engine.handlers = {
+	/* ngx_http_phase_handler_pt checker, ngx_http_handler_pt handler, ngx_uint_t next */
+	/* 0 */ { ngx_http_core_rewrite_phase, ngx_http_rewrite_handler, 1 },
+	/* 1 */ { ngx_http_core_find_config_phase, 0, 0 },
+	/* 2 */ { ngx_http_core_rewrite_phase, ngx_http_rewrite_handler, 3 },
+	/* 3 */ { ngx_http_core_post_rewrite_phase, 0, 1 },
+	/* 4 */ { ngx_http_core_generic_phase, ngx_http_limit_req_handler, 6 },
+	/* 5 */ { ngx_http_core_generic_phase, ngx_http_limit_conn_handler, 6 },
+	/* 6 */ { ngx_http_core_access_phase, ngx_http_access_handler, 9 },
+	/* 7 */ { ngx_http_core_access_phase, ngx_http_auth_basic_handler, 9 },
+	/* 8 */ { ngx_http_core_post_access_phase, 0, 9 }
+	/* 9 */ { ngx_http_core_content_phase, ngx_http_index_handler, 12 },
+	/* 10 */ { ngx_http_core_content_phase, ngx_http_autoindex_handler, 12 },
+	/* 11 */ { ngx_http_core_content_phase, ngx_http_static_handler, 12 }
+}
+
+cmcf->phase_engine.server_rewrite_index = 0;
+
+cmcf->phase_engine.location_rewrite_index = 2; // 在设置 ngx_http_request_t 的 phase_handler 的起始值时被使用
+```
+
+### 7. 运行所有的 phases
 ```c
 void ngx_http_core_run_phases(ngx_http_request_t *r)
 {
@@ -120,14 +276,17 @@ void ngx_http_core_run_phases(ngx_http_request_t *r)
     }
 }
 
+/*****************************************************************************************/
 // notes 1.
-r->phase_handler, 为 ngx_int_t 型变量，值为 enum ngx_http_phases 的枚举值。
+r->phase_handler, 为 ngx_int_t 型变量，值为 C 类型数组 cmcf->phase_engine.handlers 的下标索引。
 
 // notes 2.
 checker, 即 ngx_http_core_xxxx_phase() ：
 {
 	      ph++; r->phase_handler++; return NGX_AGAIN;  => xxx_phase()从小到大一步一步执行。
-  or 
+  or
+  	      r->phase_handler = ph->next; return NGX_AGAIN;
+  or
   	      return NGX_OK;      
 }
 
@@ -137,7 +296,7 @@ checker, 即 ngx_http_core_xxxx_phase() ：
   
 ```
 
-### 7. phase check 示例：
+### 8. phase checker 示例：
 ```c
 ngx_int_t ngx_http_core_content_phase(ngx_http_request_t *r,
     ngx_http_phase_handler_t *ph)
